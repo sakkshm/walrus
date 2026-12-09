@@ -3,11 +3,11 @@
 The system spec and the calendar milestones live in [docs/PLAN.md](PLAN.md).
 This file is the dependency-ordered build plan: each phase is runnable on its
 own and ends with a command or query that proves it works. Nothing is built
-before the thing it depends on. Use one table (`orders`) until phase 7. When
+before the thing it depends on. Use one table (`orders`) until phase 9. When
 tempted to add a feature, note it under that phase's "Deferred" line instead.
 
-The milestones in `docs/PLAN.md` map to phases like this: M1 = phases 2-5,
-M2 = 6, M3 = 7-8, M4 = 9-10.
+Milestones in `docs/PLAN.md` map to phases like this: M1 = phases 2-5,
+M2 = 6, M3 = 7-8, M4 = 9, M5 = 10, M6 = 11-12, M7 = 14, M8 = 13, M9 = 15.
 
 ```
 phase 0  env + source data
@@ -15,13 +15,17 @@ phase 1  do logical replication by hand (no code)
 phase 2  catalog -> type map -> ClickHouse DDL
 phase 3  pgoutput decoder -> NDJSON sink
 phase 4  ClickHouse writer + batcher
-phase 5  checkpoint + standby status        <- live loop done
-phase 6  transforms + DLQ
-phase 7  chunked parallel read -> NDJSON    <- backfill mechanics done
-phase 8  consistent snapshot + cutover      <- core engine done
-phase 9  metrics + SSE
-phase 10 dashboard (static page first)
-phase 11 hardening + benchmark
+phase 5  checkpoint + standby status        <- live loop done (M1)
+phase 6  transforms + DLQ                    <- M2
+phase 7  chunked parallel read -> NDJSON     <- backfill mechanics
+phase 8  consistent snapshot + cutover      <- core engine done (M3)
+phase 9  DuckDB second mirror                <- Mirror proves general (M4)
+phase 10 router + Kafka stream sink          <- V1 complete (M5)
+phase 11 metrics + SSE (per-sink lag)        <- M6
+phase 12 dashboard (static page first)       <- M6
+phase 13 hardening + benchmark               <- M8
+phase 14 V2 sinks: redis -> elastic -> snowflake/bigquery (gated) <- M7
+phase 15 V3 lake sinks: parquet on S3 -> iceberg (gated) <- M9
 ```
 
 ---
@@ -30,7 +34,8 @@ phase 11 hardening + benchmark
 
 **Build**
 - `docker-compose.yml`: Postgres 16 with `wal_level=logical`,
-  `max_replication_slots=4`, `max_wal_senders=4`; ClickHouse with 9000/8123.
+  `max_replication_slots=4`, `max_wal_senders=4`; ClickHouse 9000/8123.
+  (Redpanda joins at phase 10, Redis at phase 14, MinIO at phase 15.)
 - `scripts/seed.sql`: `orders` (bigint PK, text, numeric, timestamptz),
   `users` (with a JSONB column and a PII column), plus a generator for 1k and
   1M rows.
@@ -41,9 +46,9 @@ phase 11 hardening + benchmark
 
 **Prove**
 - `SHOW wal_level;` returns `logical`.
-- Both databases reachable; `SELECT count(*) FROM orders` returns the seeded count.
+- Both services reachable; `SELECT count(*) FROM orders` returns seeded count.
 
-**Deferred**: auth, TLS, HA, Kubernetes.
+**Deferred**: auth, TLS, HA, Kubernetes. V2 services (Elastic, Snowflake, BigQuery) and V3 services (MinIO, Iceberg catalog) stay out of the default compose.
 
 ---
 
@@ -73,11 +78,11 @@ decoder in phase 3 becomes mechanical.
 
 ---
 
-### Phase 2: Schema discovery and DDL
+### Phase 2: Schema discovery and ClickHouse DDL
 
 **Build**
 - `pgxpool` connect. Catalog query for one table: columns, types, PK.
-- `internal/source/postgres/catalog.go`, `internal/sink/clickhouse/ddl.go`.
+- `internal/source/postgres/catalog.go`, `internal/sink/mirror/clickhouse/ddl.go`.
 - Type mapper: INT4/INT8/NUMERIC/TEXT/BOOL/TIMESTAMPTZ/DATE/UUID/JSONB.
 - Generate `CREATE TABLE IF NOT EXISTS ... ENGINE = ReplacingMergeTree(_lsn)
   ORDER BY (pk)`, plus `_lsn UInt64`, `_is_deleted UInt8`.
@@ -91,7 +96,7 @@ decoder in phase 3 becomes mechanical.
 - `SHOW CREATE TABLE` in ClickHouse matches the mapping, PK in `ORDER BY`.
 - A table without a PK is rejected with a clear error, not silently mangled.
 
-**Deferred**: `ALTER TABLE` propagation, multi-column type edge cases.
+**Deferred**: `ALTER TABLE` propagation, multi-column type edge cases. Keep the mapper behind an interface so DuckDB (phase 9) reuses it.
 
 ---
 
@@ -99,20 +104,20 @@ decoder in phase 3 becomes mechanical.
 
 **Build**
 - Canonical `ChangeEvent` (op, table, lsn, pk, before, after).
-- `Sink` interface plus an `NDJSONSink` (no ClickHouse yet).
+- `WarehouseSink` + `StreamSink` interfaces plus an `NDJSONSink` (no ClickHouse yet).
 - `pglogrepl.StartReplication`, handle Relation (cache OID -> columns),
   Insert, Update, Delete, Commit.
 - Log every event and write NDJSON.
 
 **Learn**
 - pgoutput message types, relation cache, old vs new tuple, commit LSN.
-- Why the decoder must not know about ClickHouse.
+- Why the decoder must not know about ClickHouse or Kafka.
 
 **Prove**
 - Manual SQL produces one NDJSON line per change with correct op/table/lsn.
 - Unit tests decode a captured message per type.
 
-**Deferred**: ClickHouse, batching, retries.
+**Deferred**: ClickHouse, Kafka, batching, retries.
 
 ---
 
@@ -122,7 +127,7 @@ decoder in phase 3 becomes mechanical.
 - Bounded channel. Flush at 2000 rows or 500ms.
 - `PrepareBatch`, append rows, `Send`.
 - `_lsn` from commit LSN. Deletes become tombstones.
-- `ClickHouseSink` implementing the same `Sink` interface.
+- `ClickHouseSink` implementing `WarehouseSink`.
 
 **Learn**
 - Native protocol batching vs one insert per row.
@@ -166,9 +171,9 @@ decoder in phase 3 becomes mechanical.
 3. `hash_columns` (SHA-256 PII).
 4. `json_extract` (schema-changing, hardest).
 
-- Run the schema through the same chain before DDL, so extracted JSON keys are
+- Run the schema through the same chain before Mirror DDL, so extracted JSON keys are
   real columns and dropped ones never exist.
-- DLQ: append `{lsn, table, raw, error, ts}` to NDJSON, bump a counter. Never
+- DLQ: append `{lsn, table, sink, raw, error, ts}` to NDJSON, bump a counter. Never
   stall the pipeline.
 
 **Learn**
@@ -182,7 +187,7 @@ decoder in phase 3 becomes mechanical.
   native type.
 - One deliberately malformed row lands in the DLQ and the next row still flows.
 
-**Deferred**: declarative rule DSL, per-table config UI, hot reload.
+**Deferred**: filter operators (neq/gt/in), user-defined transform functions, per-table config UI, hot reload.
 
 ---
 
@@ -238,13 +243,60 @@ Read committed is fine here; this phase is about mechanics only.
 
 ---
 
-### Phase 9: Metrics and SSE
+### Phase 9: DuckDB second Mirror (Mirror proves general)
+
+**Build**
+- Extract `WarehouseSink` interface (`Setup`/`WriteBatch`/`Flush`) with
+  ClickHouse behind it.
+- Add `internal/sink/mirror/duckdb`: same type mapper, `CREATE TABLE` without
+  engine clause, upsert keyed by `(_lsn)` max-wins.
+- Same test script runs against both sinks by swapping config.
+
+**Learn**
+- Which DDL is ClickHouse-specific (engine, ORDER BY semantics) vs shared.
+- File-embedded sinks need fsync/close discipline, not TCP retry discipline.
+
+**Prove**
+- One backfill + live-op script lands identically in ClickHouse and DuckDB.
+- No decoder or pipeline code changed to add DuckDB, only a new sink impl.
+
+**Deferred**: Snowflake/BigQuery (phase 14), lake sinks (phase 15), MotherDuck.
+
+---
+
+### Phase 10: Router + Kafka stream sink (V1 complete)
+
+**Build**
+- Static YAML router: `table -> [{sink: kafka, filter_eq: ...}, {sink: clickhouse}]`.
+- `StreamSink` interface (`Send` + internal flush) plus `internal/sink/stream/kafka`
+  on a Kafka client against Redpanda: topic per table, key = pk string,
+  headers = lsn/op, idempotency key `table:pk:lsn`.
+- Per-sink retry with exponential backoff, per-sink DLQ + lag counter.
+- Backfill replays publish with `op: snapshot` so consumers can tell them apart.
+
+**Learn**
+- Mirror wants idempotent upserts versioned by LSN; Stream wants per-change
+  messages keyed for dedupe. One ChangeEvent serves both.
+- Topic-per-table keeps ordering per table without cross-table coordination.
+
+**Prove (V1 exit gate)**
+- One `orders` table fans out to ClickHouse + DuckDB + Kafka from one run.
+- `rpk topic consume orders` shows insert/update/delete/snapshot messages with keys.
+- `kill -9` + restart: no loss on any sink; replays dedupe by key/`FINAL`.
+
+**Deferred**: Redis, Elasticsearch, exactly-once, cross-table global ordering, partial-row backfill on demand.
+
+---
+
+### Phase 11: Metrics and SSE (per-sink lag)
 
 **Build**
 - Atomic counters: extracted, inserted, filtered, dlq, flush latency.
-- WAL lag via `pg_wal_lsn_diff(pg_current_wal_lsn(), confirmed_flush_lsn)`.
+- Per-sink lag: Mirror = pending batch rows; Stream = unacked messages; plus
+  WAL lag via `pg_wal_lsn_diff(pg_current_wal_lsn(), confirmed_flush_lsn)`.
 - Phase state: BACKFILLING vs STREAMING.
 - `GET /api/v1/stream` SSE, JSON every 500ms.
+- Prometheus `/metrics` exporting the same counters and per-sink lag.
 
 **Learn**
 - SSE is one-way HTTP; no websockets needed.
@@ -252,30 +304,32 @@ Read committed is fine here; this phase is about mechanics only.
 
 **Prove**
 - `curl -N` shows JSON every 500ms; lag drops when streaming catches up;
-  counters move during a load test.
+  counters move during a load test; per-sink lag identifies the slow sink.
+- Prometheus endpoint exposes the same numbers for scraping.
 
 **Deferred**: Prometheus, auth, historical metrics.
 
 ---
 
-### Phase 10: Dashboard
+### Phase 12: Dashboard
 
 **Build**
 - Embedded static HTML + vanilla JS with `EventSource`. No build step.
-- Phase badge, rows/sec, WAL lag, per-table progress, DLQ tail.
+  Read-only views; YAML stays the source of truth, the UI never writes config.
+- Phase badge, rows/sec, WAL lag, per-sink lag, per-table progress, DLQ tail.
 - React/Vite only if the static page proves too limited.
 
 **Learn**
 - The API shape before committing to a component framework.
 
 **Prove**
-- Browser shows live phase, throughput, lag, and DLQ entries during backfill.
+- Browser shows live phase, throughput, per-sink lag, and DLQ entries during backfill.
 
-**Deferred**: setup wizard, rule toggles, dark-mode theming work.
+**Deferred**: config-writing UI, setup wizard, rule toggles, dark-mode theming work.
 
 ---
 
-### Phase 11: Hardening and benchmark
+### Phase 13: Hardening and benchmark
 
 **Build**
 - Graceful shutdown, retry with backoff, stale-slot detection, config
@@ -287,7 +341,57 @@ Read committed is fine here; this phase is about mechanics only.
 - Bad config fails at startup with one clear message.
 - Restart after SIGTERM resumes cleanly.
 
-**Deferred**: exactly-once, schema-change replication, multi-source, K8s.
+**Deferred**: exactly-once, schema-change replication, multi-source, K8s, V2/V3 sinks.
+
+---
+
+### Phase 14: V2 sinks, gated (Redis -> Elasticsearch -> Snowflake/BigQuery)
+
+Do these in order. Each reuses the phase 10 test script with only config changed.
+
+**Build**
+- Redis (`internal/sink/stream/redis`): Streams `XADD` mode + Strings `SET
+  <table>:<pk>` mode on one `go-redis` client.
+- Elasticsearch (`internal/sink/stream/elastic`): index per table, doc `_id` =
+  pk string, `_bulk` flush, tombstone = delete, mapping from post-transform schema.
+- Snowflake/BigQuery (`internal/sink/mirror/snowflake|bigquery`): shared Parquet
+  staging (PUT + COPY / GCS load or Storage Write API) then `MERGE` dedup.
+  Creds via env only; tests skip cleanly without them; compose unchanged.
+
+**Learn**
+- Cache sinks want latest-value overwrite; search sinks want mapping control;
+  cloud warehouses want staged loads, not row inserts.
+
+**Prove**
+- Redis: `XREAD` shows ops, `GET <table>:<pk>` shows latest value.
+- Elasticsearch: doc count matches source `FINAL` state after backfill + ops.
+- Snowflake/BigQuery (with creds): backfill + live ops + restart converge via
+  `MERGE`; without creds `go test ./...` still passes with skips.
+
+**Deferred**: SQS, Pub/Sub, NATS, Typesense/Meilisearch, second source. Lake sinks are phase 15.
+
+---
+
+### Phase 15: V3 lake sinks, gated (Parquet on S3 -> Iceberg)
+
+Do Parquet first, Iceberg second. Each reuses the phase 10 test script with only config changed.
+
+**Build**
+- Parquet on S3 (`internal/sink/lake/parquet`): dataset per table on locally-run
+  MinIO (never required for default dev).
+- Iceberg (`internal/sink/lake/iceberg`): REST catalog via env, delete format
+  per catalog docs. No compaction or maintenance service.
+- Reuse the V2 Parquet staging layer where possible. Creds/catalog via env
+  only; tests skip cleanly without them.
+
+**Learn**
+- Lake sinks want staged files, not row inserts; the catalog owns the commit.
+
+**Prove**
+- Parquet: row counts match source after backfill + ops; restart resumes by
+  chunk watermark; without MinIO `go test ./...` still passes with skips.
+- Iceberg (with catalog): snapshot + live ops converge to source state with
+  deletes handled by the chosen delete format.
 
 ---
 
@@ -295,18 +399,20 @@ Read committed is fine here; this phase is about mechanics only.
 
 1. Phase 1 (by-hand CDC). You will debug the rest faster.
 2. Phase 3 (decoder to NDJSON).
-3. Phase 4 (writer). Now data moves live.
+3. Phase 4 (ClickHouse writer). Now data moves live.
 4. Phase 5 (checkpoint). Now it is safe.
 5. Phase 8 (snapshot + cutover). Now it is the actual product.
+6. Then phase 9 (DuckDB) + phase 10 (Kafka). Now it is a platform, not a pipe.
 
 Everything else is observability and polish.
 
-### First demo, defined
+### First demo, defined (V1)
 
 One `orders` table, 1k seeded rows. Start the server, run insert/update/delete
 in `psql`, see the exact current state in ClickHouse via
-`SELECT ... FINAL WHERE _is_deleted = 0`, then `kill -9` and restart with no
-lost or duplicated rows. If that works, the thesis is proven.
+`SELECT ... FINAL WHERE _is_deleted = 0`, the same rows in DuckDB, and the same
+ops in the Kafka topic. Then `kill -9` and restart with no lost or duplicated
+rows. If that works, the thesis is proven.
 
 ### Concepts checklist
 
@@ -320,6 +426,10 @@ lost or duplicated rows. If that works, the thesis is proven.
 | 6 | in-flight ETL, PII egress, DLQ |
 | 7 | ctid chunking, bounded concurrency |
 | 8 | exported snapshots, cutover, idempotent replay |
-| 9 | lag measurement, SSE |
-| 10 | thin UI over a real API |
-| 11 | failure modes under load |
+| 9 | sink interfaces, shared vs engine-specific DDL |
+| 10 | routing, keyed messages, per-sink retry/backfill |
+| 11 | lag measurement, SSE |
+| 12 | thin UI over a real API |
+| 13 | failure modes under load |
+| 14 | staged warehouse loads, search mappings, cache overwrite |
+| 15 | staged lake loads, catalog commits, delete formats |

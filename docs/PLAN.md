@@ -1,13 +1,19 @@
 ## Walrus Plan
 
-Build a **Hybrid PostgreSQL $\rightarrow$ ClickHouse ETL & CDC Replication Engine**.
+Build a **general Postgres CDC platform, ClickHouse-first**, with three sink families off one core.
 
-Unlike basic cron-based ETL scripts or timestamp-polling tools that miss hard `DELETE`s and concurrent writes, this system acts as a **zero-downtime live database mirror with an in-flight ETL layer**:
+Source is Postgres only (PG 14+, no extension required). Sinks are pluggable.
 
-1. **Zero-Config Onboarding:** Point it at a Postgres database and ClickHouse instance. It inspects your Postgres schemas, applies your optional ETL rules (drop/rename columns, SHA-256 hash PII, extract JSONB keys, filter rows), and automatically creates matching ClickHouse `ReplacingMergeTree` tables.
-2. **Parallel Historical Backfill:** Splits existing multi-million-row tables into disjoint chunks (`ctid` physical page blocks or primary-key ranges) and streams them across a **4-worker pool** with constant memory usage.
-3. **Continuous WAL CDC (`pgoutput`):** Seamlessly transitions from the historical snapshot to tailing PostgreSQL's Write-Ahead Log (`pgoutput` binary stream), capturing every `INSERT`, `UPDATE`, and `DELETE` with sub-second latency.
-4. **Live Control & Observability UI:** Exposes a REST API and Server-Sent Events (SSE) stream to a dark-mode React dashboard showing real-time throughput (rows/sec), replication WAL lag (bytes/ms), worker utilization, and a Dead-Letter Queue (DLQ) for failed rows.
+1. **Mirror mode (PeerDB-style table replication):** batch writers that own DDL, version rows by `_lsn`, tombstone deletes. Targets: ClickHouse flagship, DuckDB second, Snowflake/BigQuery in V2.
+2. **Stream mode (Sequin-style events):** per-row JSON messages with filter/route/retry per sink. Targets: Kafka first, Redis and Elasticsearch in V2.
+
+Core stays the same for both: parallel snapshot, WAL CDC (`pgoutput`), consistent snapshot-to-WAL handoff, crash-safe LSN checkpoints, backpressure, in-flight transforms, DLQ, SSE observability.
+
+### V1 vs V2 vs V3
+
+* **V1:** core engine + ClickHouse -> DuckDB -> Kafka. Shippable platform story with no cloud creds.
+* **V2:** Redis -> Elasticsearch -> Snowflake/BigQuery. All gated so the repo runs without them.
+* **V3:** Parquet on S3 -> Apache Iceberg. Gated like V2 (MinIO locally, catalog via env); repo passes without them.
 
 ---
 
@@ -15,176 +21,193 @@ Unlike basic cron-based ETL scripts or timestamp-polling tools that miss hard `D
 
 ### Core Data Movement & DB Internals
 
-* **Connection Pooling (`pgxpool` + `clickhouse-go/v2`):** Eliminates per-query TCP/TLS handshake overhead across source workers and sink batch writers.
-* **Constant-Memory Streaming Pipeline:** Bounded Go channels connect the extractor, transform chain, batch builder, and 4-worker sink pool—keeping RAM flat even when migrating 30M+ rows.
-* **Consistent Snapshot-to-WAL Handoff:** Creates the logical replication slot *first* to lock `consistent_point` LSN and `snapshot_name`, runs parallel `REPEATABLE READ` snapshot workers, and resumes WAL streaming from that exact LSN without table locks or data loss.
-* **True Mutability in ClickHouse:** Maps `INSERT` and `UPDATE` events to new rows stamped with `_lsn` (version) and `DELETE` events to tombstone rows (`_is_deleted = 1`), letting ClickHouse's `ReplacingMergeTree(_lsn)` deduplicate asynchronously and serve exact state via `SELECT ... FINAL`.
-* **Crash-Safe Checkpointing:** Persists committed LSNs and completed backfill chunk watermarks locally (via bbolt) *only after* ClickHouse confirms the batch insert—guaranteeing at-least-once delivery across `SIGKILL`/restarts.
-* **Backpressure Control:** When ClickHouse batch inserts slow down, bounded channels fill up and pause `StandbyStatusUpdate` LSN ACKs to Postgres, keeping unconsumed WAL safely on Postgres disk instead of OOM-ing the Go process.
+* **Connection pooling (`pgxpool`):** one pool for catalog/snapshot workers, one long-lived replication conn.
+* **Constant-memory streaming pipeline:** bounded Go channels connect extractor, transform chain, router, and per-sink batchers. Flat RSS on multi-million-row backfills.
+* **Consistent snapshot-to-WAL handoff:** create the logical slot first, lock `consistent_point` LSN + `snapshot_name`, run parallel `REPEATABLE READ` snapshot workers, resume WAL from that LSN. Later WAL events win by higher `_lsn`.
+* **Backpressure:** bounded channels fill up when a sink slows down, which pauses LSN ACKs to Postgres and keeps unconsumed WAL on disk instead of OOM-ing Go.
+* **Crash-safe checkpointing:** persist committed LSNs + finished backfill chunk IDs in bbolt only after the sink confirms. At-least-once on purpose; sinks dedupe by key.
 
-### In-Flight ETL & Schema Management
+### Canonical Record
 
-* **Automatic Post-Transform DDL Generation:** Maps PostgreSQL types (`INT4`, `INT8`, `NUMERIC`, `TEXT`, `BOOL`, `TIMESTAMPTZ`, `DATE`, `UUID`, `JSONB`) to native ClickHouse types *after* applying transform rules.
-* **Declarative Transform Chain:**
-* `drop_columns` & `rename_columns` (schema projection/aliasing).
-* `hash_columns` (SHA-256 PII masking before network transmission).
-* `json_extract` (flatten nested `JSONB` keys into typed top-level ClickHouse columns).
-* `filter_eq` (drop irrelevant rows in flight before batching).
+```go
+type ChangeEvent struct {
+    Table string
+    Op    string // insert | update | delete | snapshot
+    LSN   uint64
+    PK    map[string]any
+    Before map[string]any
+    After  map[string]any
+}
+```
 
+Stream envelope adds `Key = table:pk:lsn` as idempotency key.
 
-* **Dead-Letter Queue (DLQ):** Captures rows that fail type coercion or transform rules with the raw payload, error reason, and LSN without stalling the pipeline.
-* **Pluggable `Sink` Interface:** Keeps ClickHouse native TCP batching (`PrepareBatch`) as the primary sink while isolating the pipeline behind a `Sink` contract (plus a lightweight NDJSON/Null sink for fast unit testing).
+### Mirror Sinks (`WarehouseSink`)
+
+Contract: `Setup(DDL) / WriteBatch([]ChangeEvent) / Flush`.
+
+* **ClickHouse (V1 flagship):** auto-DDL to `ReplacingMergeTree(_lsn) ORDER BY (pk)` plus `_lsn UInt64`, `_is_deleted UInt8`. Native TCP `PrepareBatch`, flush every 2,000 rows or 500ms. Deletes become tombstones. Read contract: `SELECT ... FINAL WHERE _is_deleted = 0`.
+* **DuckDB (V1 second):** embedded file, same DDL mapper minus ClickHouse engine clause, upsert by `_lsn`. Proves the Mirror interface with zero infra. Also the offline test target.
+* **Snowflake / BigQuery (V2, gated):** shared Parquet staging layer (local stage PUT + COPY, or GCS load / Storage Write API), then `MERGE` / `ROW_NUMBER()` dedup view. Key-pair / service-account auth. Tests gated behind env creds; repo must pass without them.
+
+### Stream Sinks (`StreamSink`)
+
+Contract: `Send(ChangeEvent)` with internal batching where the system supports it, plus per-sink retry with exponential backoff and DLQ. Ordering is per-table; cross-table global ordering is out of scope.
+
+* **Kafka (V1, via Redpanda image):** topic per table, key = pk string, headers = lsn/op. Idempotent producer. Backfill replays as `snapshot` op so consumers can distinguish them.
+* **Redis (V2):** one client, two modes. Streams mode `XADD <table> * ...`, Strings mode `SET <table>:<pk> <json>`. Covers cache-sync demos.
+* **Elasticsearch (V2):** index per table, doc `_id` = pk string, `_bulk` flush, tombstone = delete. Mapping derived from post-transform schema.
+
+### Lake Sinks (`LakeSink`, V3 gated)
+
+Contract: `StageParquet(batch) / Commit`. Reuses post-transform schema, chunk watermarks, DLQ, per-sink lag.
+
+* **Parquet on S3 (V3 first):** MinIO locally, no catalog. One dataset per table, row counts match source after backfill + ops.
+* **Apache Iceberg (V3 second):** REST catalog via env, deletes via the catalog's delete format. No compaction/maintenance service.
+
+### Router + In-Flight ETL
+
+* **Router:** `table -> list of sinks`, each with optional `filter_eq` and shared transform chain output. V1 router is static YAML with topic/index name templates; filter operators and per-message dynamic routing come later. Hot reload is deferred. User-defined transform functions (Sequin-style Elixir) are out; the fixed chain covers V1.
+* **Transform chain (stateless, in order):** `drop_columns`, `rename_columns`, `filter_eq`, `hash_columns` (SHA-256 PII before egress), `json_extract` (schema-changing, hardest, last).
+* **Post-transform DDL:** run the schema through the same chain before Mirror `Setup`, so extracted JSONB keys exist as native columns and dropped columns never exist.
+* **DLQ:** `{lsn, table, sink, raw, error, ts}` appended to NDJSON + atomic counter. Never stalls the pipeline.
 
 ### Developer Experience & Web UI
 
-* **Zero-Config Quick Start:** Sensible defaults (`batch_size: 2000`, `flush_interval: 500ms`, `workers: 4`), CLI flags, YAML config (`config.yaml`), and `docker-compose.yml`.
-* **Minimalist Dark-Mode Dashboard (`#121212` / `#08080C`):**
-* Connection tester and Postgres table/column discovery.
-* Pipeline phase indicator (`BACKFILLING` $\rightarrow$ `STREAMING WAL`).
-* Live sparklines for rows/sec, batch latency, and WAL replication lag (`pg_current_wal_lsn() - confirmed_flush_lsn`).
-* Per-table transform rule toggles and DLQ error inspector.
-
-
+* **Zero-config quick start:** `batch_size: 2000`, `flush_interval: 500ms`, `workers: 4`, CLI flags, YAML config, `docker-compose.yml` with Postgres + ClickHouse (Redpanda, Redis, MinIO join at their phases).
+* **Connector-style CLI:** `discover` (list tables/schemas), `sync` (run pipeline), `check` (validate conns). `spec` is just the commented `config.yaml`. YAML is the source of truth; no Management API in V1.
+* **Dashboard (static HTML + SSE first, monitor-only):** phase badge (`BACKFILLING` vs `STREAMING`), rows/sec, per-sink lag, per-table progress, DLQ tail. Same numbers on Prometheus `/metrics`. React only if the static page proves too limited.
 
 ---
 
-## 3. System Architecture & Repository Layout
+## 3. Architecture & Layout
 
 ```text
 +-----------------------------------------------------------------------+
-| PostgreSQL (wal_level = logical)                                      |
-|  ├── Historical Tables (REPEATABLE READ + pg_export_snapshot)         |
-|  └── Logical Replication Slot (pgoutput binary stream)                |
-+-----------------------------------+-----------------------------------+
+| PostgreSQL (wal_level = logical, source only)                         |
+|   - Historical Tables (REPEATABLE READ + pg_export_snapshot)          |
+|   - Logical Replication Slot (pgoutput binary stream)                 |
++-----------------------------------+-------------------------------+
                                     |
                                     v
 +-----------------------------------------------------------------------+
 | Go Streaming Engine                                                   |
-|  ├── 1. Snapshotter (4-worker PK / ctid range scanner)                |
-|  ├── 2. WAL Consumer (pglogrepl binary decoder -> ChangeEvent)        |
-|  ├── 3. Transform Chain (Drop / Rename / Hash / JSONB / Filter)       |
-|  ├── 4. Bounded Batcher (rows / bytes / timer -> backpressure)        |
-|  └── 5. State Store (Atomic LSN & chunk watermarks in bbolt)          |
-+-------------------+-----------------------------------+---------------+
-                    | Valid []ChangeEvent               | Failed Events
-                    v                                   v
-          [ Sink Interface ]                  +-------------------+
-         /                  \                 | Dead-Letter Queue |
-        v                    v                +-------------------+
-+---------------------------------+  +----------------------------------+
-| ClickHouse Sink (Primary)       |  | NDJSON / Mock Sink (Testing)     |
-|  ├── Auto-DDL Generator         |  +----------------------------------+
-|  ├── Native TCP PrepareBatch    |
-|  └── ReplacingMergeTree(_lsn)   |
-+---------------------------------+
-                    |
-                    v
-+-----------------------------------------------------------------------+
-| Control Plane (REST + SSE) & Dark-Mode Web UI (React + TypeScript)    |
-+-----------------------------------------------------------------------+
-
+|   1. Snapshotter (4-worker ctid range scanner)                        |
+|   2. WAL Consumer (pglogrepl decoder -> ChangeEvent)                  |
+|   3. Transform Chain (Drop / Rename / Filter / Hash / JSON)           |
+|   4. Router (table -> sinks, per-sink filter)                         |
+|   5. Per-sink Batcher (rows / bytes / timer -> backpressure)          |
+|   6. State Store (bbolt LSN + chunk watermarks)                       |
++-------------------+-----------------------------------------------+
+                    | Valid ChangeEvent           | Failed Events
+                    v                             v
+        [ WarehouseSink ]  [ StreamSink ]  [ LakeSink ]  [ Dead-Letter Queue ]
+          /         \          |      |        |      |
+         v           v         v      v        v      v
++--------------+ +----------+ +----------+ +----------+ +-----------+ +-----------+
+| ClickHouse   | | DuckDB   | | Kafka    | | Redis    | | Elastic   | | Parquet / |
+| V1 flagship  | | V1       | | V1       | | V2       | | V2        | | Iceberg   |
++--------------+ +----------+ +----------+ +----------+ +-----------+ | V3 gated  |
++--------------+ +-----------------------------------------------      +-----------+
+| Snowflake /  | | Control Plane (REST + SSE) + static dashboard |
+| BigQuery V2  | |                                               |
+| (gated)      | +-----------------------------------------------+
++--------------+
 ```
 
-### Target Directory Structure
+Target layout:
 
 ```text
-├── cmd/server/              # CLI & server entrypoint (ingest, serve, sample-config)
-├── internal/
-│   ├── config/              # YAML + flag loader with zero-config defaults
-│   ├── source/postgres/     # pgxpool, catalog inspector, parallel snapshotter, pglogrepl WAL reader
-│   ├── transform/           # Transformer interface, built-in ETL rules, DLQ writer
-│   ├── pipeline/            # Canonical ChangeEvent, bounded batcher, 4-worker orchestrator
-│   ├── sink/                # Sink interface, ClickHouse native TCP writer, NDJSON test sink
-│   ├── state/               # Atomic LSN & chunk checkpoint persistence (bbolt)
-│   └── api/                 # REST endpoints + SSE telemetry broadcaster
-├── web/                     # React + TypeScript + Tailwind dark-mode dashboard
-├── scripts/                 # Data generator & benchmark scripts (1M–10M rows)
-└── docker-compose.yml       # Postgres 16 (logical WAL) + ClickHouse Server
-
+cmd/server/              # ingest, sync, discover, check, sample-config
+internal/
+  config/                # YAML + flag loader
+  source/postgres/       # catalog, snapshotter, wal reader
+  transform/             # chain + DLQ writer
+  pipeline/              # ChangeEvent, batcher, router, orchestrator
+  sink/
+    mirror/              # warehousesink iface + clickhouse + duckdb (+ snowflake/bq in V2)
+    stream/              # streamsink iface + kafka (+ redis/es in V2)
+    lake/                # lakesink iface + parquet/iceberg (V3, gated)
+  state/                 # bbolt LSN + watermarks
+  api/                   # REST + SSE broadcaster
+web/                     # static dashboard
+scripts/                 # seed + benchmark scripts
+docker-compose.yml       # postgres + clickhouse (+ redpanda/redis/minio at their phases)
 ```
 
 ---
 
-## 4. Step-by-Step MVP Build Guide
+## 4. Milestones
 
-Build this in **4 tight milestones** so you have a working end-to-end pipeline at every stage rather than waiting weeks to see data move.
+Build V1 first and keep it shippable at every step. V2 and V3 only start after the V1 exit gate passes.
 
-### Milestone 1: Infrastructure & Live WAL-to-ClickHouse Loop (Days 1–3)
+### M1: Live WAL-to-ClickHouse loop (days 1-3)
 
-**Goal:** Stream live `INSERT`, `UPDATE`, and `DELETE` events from Postgres into ClickHouse with zero data loss on restart.
+Catalog query (`information_schema` + `pg_index`) -> ClickHouse auto-DDL -> `pglogrepl` consumer (Relation/Insert/Update/Delete/Commit -> ChangeEvent) -> bounded batch writer (`PrepareBatch`, 2,000 rows / 500ms, tombstones on delete) -> bbolt LSN checkpoint + `StandbyStatusUpdate` only after `batch.Send()` returns nil.
 
-1. **Spin Up Local Databases (`docker-compose.yml`):**
-* Configure Postgres 16 with command flags: `-c wal_level=logical -c max_replication_slots=4 -c max_wal_senders=4`.
-* Configure ClickHouse Server with TCP (`9000`) and HTTP (`8123`) ports exposed.
+Prove: `INSERT`/`UPDATE`/`DELETE` in psql appear in `SELECT ... FINAL WHERE _is_deleted = 0`; `kill -9` + restart loses nothing.
 
+### M2: Transforms + DLQ (days 4-5)
 
-2. **Build Auto-DDL & Type Mapper (`internal/source/postgres/catalog.go` & `internal/sink/clickhouse/ddl.go`):**
-* Query `information_schema.columns` and `pg_index` for primary keys.
-* Auto-execute `CREATE TABLE IF NOT EXISTS ... ENGINE = ReplacingMergeTree(_lsn) ORDER BY (<pk_columns>)` in ClickHouse, appending `_lsn UInt64` and `_is_deleted UInt8` system columns.
+Chain order: drop/rename, filter_eq, hash, json_extract last. Wire post-transform schema into Mirror DDL. DLQ row `{lsn, table, sink, raw, error, ts}` + counter, no stall.
 
+Prove: hashed column never plaintext in ClickHouse, dropped/filtered absent, extracted JSON key queryable, one bad row lands in DLQ and the next flows.
 
-3. **Implement `pglogrepl` Consumer (`internal/source/postgres/wal.go`):**
-* Create a publication (`CREATE PUBLICATION pg2ch_pub FOR TABLE ...`) and logical replication slot (`pgoutput`).
-* Decode `RelationMessage` (cache column OIDs/names), `InsertMessage`, `UpdateMessage`, `DeleteMessage`, and `CommitMessage` into canonical `ChangeEvent` structs.
+### M3: Parallel backfill + consistent cutover (days 6-8)
 
+Chunk by `ctid` page ranges (last chunk open-ended), 4 workers streaming `snapshot` events stamped with slot `consistent_point` LSN, chunk watermarks in bbolt, cut over to WAL only after all chunks ACK.
 
-4. **Implement Native Batch Writer & LSN Checkpoints (`internal/sink/clickhouse/writer.go`):**
-* Buffer events in a bounded channel; flush via `conn.PrepareBatch` every `2,000` rows or `500ms`.
-* Save the committed `CommitMessage` LSN to bbolt and send `pglogrepl.SendStandbyStatusUpdate` to Postgres *only after* `batch.Send()` returns `nil`.
-* **Verification:** Run `INSERT`, `UPDATE`, and `DELETE` in `psql`, then verify `SELECT * FROM <table> FINAL WHERE _is_deleted = 0` in `clickhouse-client`.
+Prove: concurrent writes during backfill still converge (`FINAL` count + checksum match), `kill -9` mid-backfill resumes exactly.
 
+### M4: DuckDB second Mirror (V1)
 
+Implement `WarehouseSink` interface with ClickHouse behind it, add DuckDB impl (same mapper, upsert by `_lsn`). Same test suite passes on both by swapping sink.
 
----
+Prove: one backfill lands identically in ClickHouse and DuckDB.
 
-### Milestone 2: In-Flight ETL Transforms & Dead-Letter Queue (Days 4–5)
+### M5: Router + Kafka Stream (V1 complete)
 
-**Goal:** Transform and filter events in memory before ClickHouse DDL generation and batch insertion.
+Static YAML router `table -> sinks + filter_eq`. Kafka sender: topic per table, key = pk, idempotency key header, retries with backoff, per-sink DLQ + lag metric. Backfill replays as `snapshot` op. Partial-row backfill on demand is post-V1.
 
-1. **Define `Transformer` Chain (`internal/transform/`):**
-* Chain stateless operators (`DropColumns`, `RenameColumns`, `HashColumns`, `JSONExtract`, `FilterEq`) executed sequentially on each `ChangeEvent`.
+Prove (V1 exit gate): one `orders` table fans out to ClickHouse + DuckDB + Kafka; per-sink lag visible over SSE; restart loses nothing on any sink.
 
+### M6: API + dashboard (V1 polish)
 
-2. **Wire Post-Transform Schema into Auto-DDL:**
-* Pass the Postgres `TableSchema` through a dry-run schema transformer before creating the ClickHouse table so newly extracted JSONB fields exist as native columns and dropped columns are omitted.
+Atomic counters (extracted/inserted/filtered/dlq/flush latency), WAL lag via `pg_wal_lsn_diff`, phase state, per-sink lag, `GET /api/v1/stream` SSE every 500ms plus Prometheus `/metrics` with the same numbers, static HTML dashboard (monitor-only).
 
+Prove: `curl -N` shows JSON every 500ms; browser shows phase, throughput, lag, DLQ tail during backfill.
 
-3. **Add DLQ Persistence:**
-* If a row fails JSON parsing or type casting, write `{lsn, table, raw_event, error, timestamp}` to a local DLQ table/file and increment an atomic `dlq_errors` counter instead of crashing the worker.
+### M7: V2 sinks (gated, in order: Redis -> Elasticsearch -> Snowflake/BigQuery)
 
+* Redis: `XADD` + `SET` modes on one client.
+* Elasticsearch: `_bulk` flush, `_id` = pk, tombstone delete.
+* Snowflake/BigQuery: Parquet staging + COPY/load + MERGE, creds via env, tests skipped without them.
 
+Prove: each V2 sink reuses the V1 test script (backfill + live ops + restart) with only config changed.
 
----
+### M8: Hardening + benchmark
 
-### Milestone 3: Parallel Consistent Historical Backfill (Days 6–8)
+Graceful shutdown, retry with backoff, stale-slot detection, config validation, table include/exclude. Benchmark 1M and 10M rows: backfill time, steady-state RSS, lag recovery after burst.
 
-**Goal:** Migrate existing multi-million-row tables concurrently before seamlessly cutting over to the WAL stream.
+Prove: 10M-row backfill completes, RSS flat, lag recovers, bad config fails fast with one message.
 
-1. **Lock Snapshot & LSN Together:**
-* Execute `CREATE_REPLICATION_SLOT pg2ch_slot LOGICAL pgoutput`. Capture both `ConsistentPoint` (LSN) and `SnapshotName` from the response.
+### M9: V3 lake sinks (gated, in order: Parquet on S3 -> Iceberg)
 
+* Parquet on S3: run MinIO locally, dataset per table. Never required for default dev.
+* Iceberg: REST catalog via env, delete format per catalog docs. No maintenance service.
 
-2. **Chunk & Stream via 4-Worker Pool (`internal/source/postgres/snapshot.go`):**
-* Divide each table into `ctid` page ranges (e.g. `(0,0)` to `(max_blocks, 0)` in chunks of 5,000 pages) or primary-key ranges.
-* Each of the 4 workers opens a transaction with `BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ; SET TRANSACTION SNAPSHOT '<SnapshotName>';`, streams rows into the transform/batch pipeline as `SNAPSHOT` events, and records completed chunk IDs in the state store.
-
-
-3. **Cutover to WAL:**
-* Once all chunks complete, start the Milestone 1 WAL consumer from `ConsistentPoint` LSN. Any row modified during the snapshot is replayed with a higher `_lsn` and deduplicated automatically by `ReplacingMergeTree`.
-
-
+Prove: Parquet row counts match source after backfill + ops and restart resumes by chunk watermark; Iceberg converges to source state through the configured catalog with deletes handled.
 
 ---
 
-### Milestone 4: REST API, SSE Telemetry & Dark-Mode Web UI (Days 9–12)
+### If you only build five things
 
-**Goal:** Expose live operational visibility and interactive pipeline controls.
+1. M1 live loop. Data moves.
+2. M2 checkpoint ordering (sink first, Postgres second). Data is safe.
+3. M3 snapshot + cutover. It is the actual product.
+4. M4 DuckDB. Proves Mirror is general.
+5. M5 Kafka + router. Proves Stream is general.
 
-1. **Metrics & SSE Broadcaster (`internal/api/`):**
-* Track atomic counters (`rows_extracted`, `rows_inserted`, `rows_filtered`, `dlq_count`, `batch_flush_ms`) and query `pg_wal_lsn_diff(pg_current_wal_lsn(), confirmed_flush_lsn)` every second.
-* Broadcast JSON snapshots every `500ms` over `GET /api/v1/stream` (SSE).
+### First demo, defined
 
-
-2. **Build Minimalist Dark-Mode UI (`web/`):**
-* **Setup View:** Connection string tester, table selector, and per-table ETL rule checkboxes (drop/hash/JSON extract).
-* **Live Pipeline View:** Phase badge (`BACKFILLING` vs. `STREAMING`), rows/sec throughput counter, WAL lag readout, per-table progress bars, and DLQ error log table.
+One `orders` table, 1k seeded rows. Start server, run insert/update/delete in psql, see current state in ClickHouse (`FINAL`), same rows in DuckDB, same ops in Kafka topic. `kill -9`, restart, no loss. That is the thesis.
