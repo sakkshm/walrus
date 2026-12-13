@@ -12,30 +12,30 @@ M2 = 6, M3 = 7-8, M4 = 9, M5 = 10, M6 = 11-12, M7 = 14, M8 = 13, M9 = 15.
 ```
 phase 0  env + source data
 phase 1  do logical replication by hand (no code)
-phase 2  catalog -> type map -> ClickHouse DDL
+phase 2  daemon+engine -> connections -> catalog -> type map -> CH DDL
 phase 3  pgoutput decoder -> NDJSON sink
 phase 4  ClickHouse writer + batcher
 phase 5  checkpoint + standby status        <- live loop done (M1)
 phase 6  transforms + DLQ                    <- M2
 phase 7  chunked parallel read -> NDJSON     <- backfill mechanics
 phase 8  consistent snapshot + cutover      <- core engine done (M3)
-phase 9  DuckDB second mirror                <- Mirror proves general (M4)
-phase 10 router + Kafka stream sink          <- V1 complete (M5)
+phase 9  router + Kafka stream sink          <- Stream proves general (M4)
+phase 10 Elasticsearch search sink            <- V1 complete (M5)
 phase 11 metrics + SSE (per-sink lag)        <- M6
 phase 12 dashboard (static page first)       <- M6
 phase 13 hardening + benchmark               <- M8
-phase 14 V2 sinks: redis -> elastic -> snowflake/bigquery (gated) <- M7
+phase 14 V2 sinks: redis -> duckdb -> snowflake/bigquery (gated) <- M7
 phase 15 V3 lake sinks: parquet on S3 -> iceberg (gated) <- M9
 ```
 
 ---
 
-### Phase 0: Environment and a real source
+### Phase 0: Environment and a real source (DONE)
 
 **Build**
 - `docker-compose.yml`: Postgres 16 with `wal_level=logical`,
   `max_replication_slots=4`, `max_wal_senders=4`; ClickHouse 9000/8123.
-  (Redpanda joins at phase 10, Redis at phase 14, MinIO at phase 15.)
+  (Redpanda joins at phase 9, Elasticsearch at phase 10, Redis and DuckDB at phase 14, MinIO at phase 15.)
 - `scripts/seed.sql`: `orders` (bigint PK, text, numeric, timestamptz),
   `users` (with a JSONB column and a PII column), plus a generator for 1k and
   1M rows.
@@ -48,11 +48,11 @@ phase 15 V3 lake sinks: parquet on S3 -> iceberg (gated) <- M9
 - `SHOW wal_level;` returns `logical`.
 - Both services reachable; `SELECT count(*) FROM orders` returns seeded count.
 
-**Deferred**: auth, TLS, HA, Kubernetes. V2 services (Elastic, Snowflake, BigQuery) and V3 services (MinIO, Iceberg catalog) stay out of the default compose.
+**Deferred**: auth, TLS, HA, Kubernetes. V1 search/queue services (Redpanda, Elastic) join compose at their phases; V2 services (Redis, DuckDB needs none, Snowflake, BigQuery) and V3 services (MinIO, Iceberg catalog) stay out of the default compose.
 
 ---
 
-### Phase 1: Do CDC by hand, no code
+### Phase 1: Do CDC by hand, no code (DONE)
 
 **Build**
 - Create the publication and slot from `psql`.
@@ -78,25 +78,34 @@ decoder in phase 3 becomes mechanical.
 
 ---
 
-### Phase 2: Schema discovery and ClickHouse DDL
+### Phase 2: Daemon, engine, connections, catalog, ClickHouse DDL
 
-**Build**
-- `pgxpool` connect. Catalog query for one table: columns, types, PK.
-- `internal/source/postgres/catalog.go`, `internal/sink/mirror/clickhouse/ddl.go`.
-- Type mapper: INT4/INT8/NUMERIC/TEXT/BOOL/TIMESTAMPTZ/DATE/UUID/JSONB.
-- Generate `CREATE TABLE IF NOT EXISTS ... ENGINE = ReplacingMergeTree(_lsn)
-  ORDER BY (pk)`, plus `_lsn UInt64`, `_is_deleted UInt8`.
+Daemon first, everything else plugs into it. Two binaries are the end product (packaged in phase 13): `cmd/walrus` (daemon, no subcommands, the Docker image entrypoint, embedded web inside) and `cmd/walrus-cli` (cobra thin client over the API). The CLI never connects to Postgres/ClickHouse directly. Config precedence: job spec > env var > built-in default; bootstrap-only values (listen addr, data dir) stay env/flags.
+
+**Build in this order inside the phase:**
+1. Engine + registry: `internal/pipeline/engine.go` - `Engine` struct holding instantiated source/sinks by name, router (placeholder), state (placeholder). Sources/sinks register factories by name (`postgres`, `clickhouse`, ...); the engine instantiates by lookup, unknown name fails fast listing available factories. No pipeline logic yet.
+2. Daemon: `internal/daemon/server.go` - HTTP control API on `:8080` (localhost bind), graceful SIGTERM shutdown (close pools, checkpoint). `cmd/walrus/main.go` is the daemon entrypoint (flags/env only, no subcommands); host dev and the Docker image run the same binary.
+3. Connections own their DSNs and read config via factories (job spec > env > default, `${VAR}` expansion for secrets): `internal/source/postgres` opens a `pgxpool` with `Check` (connectivity + `SHOW wal_level`); `internal/sink/mirror/clickhouse` opens from DSN with `Check` (ping + `SELECT 1`).
+4. `walrus-cli` thin client (`cmd/walrus-cli/`): `check` calls the daemon API and loops over every configured component's `Check` (general by construction, new sinks register automatically). `discover --table` calls the daemon, which uses the source connection. `--api` flag / `WALRUS_API` env, default `http://localhost:8080`. Offline mode: `check --config job.yaml` validates without a running daemon.
+5. Catalog query for one table: columns, types, PK.
+   - `internal/source/postgres/catalog.go`, `internal/sink/mirror/clickhouse/ddl.go`.
+6. Type mapper: INT4/INT8/NUMERIC/TEXT/BOOL/TIMESTAMPTZ/DATE/UUID/JSONB.
+7. Generate `CREATE TABLE IF NOT EXISTS ... ENGINE = ReplacingMergeTree(_lsn)
+   ORDER BY (pk)`, plus `_lsn UInt64`, `_is_deleted UInt8`.
 
 **Learn**
+- Daemon owns connections and state; CLI and web are clients. One caller means inline glue is fine, two callers means logic belongs in `internal/`.
 - `information_schema` vs `pg_catalog`, PK discovery via `pg_index`.
 - ClickHouse ordering key is the dedup key, not a performance afterthought.
 - Why tombstones exist at all (MergeTree is append-only).
 
 **Prove**
+- The `walrus` daemon binary starts; `walrus-cli check` (against the API) prints postgres ok with `wal_level` and clickhouse ok; killing the daemon makes the CLI fail with a clear "daemon not reachable" error.
+- An unknown sink/source name in env or a job spec fails fast, listing registered factory names.
 - `SHOW CREATE TABLE` in ClickHouse matches the mapping, PK in `ORDER BY`.
 - A table without a PK is rejected with a clear error, not silently mangled.
 
-**Deferred**: `ALTER TABLE` propagation, multi-column type edge cases. Keep the mapper behind an interface so DuckDB (phase 9) reuses it.
+**Deferred**: `ALTER TABLE` propagation, multi-column type edge cases, Docker image + release packaging (phase 13), auth on the API. Keep the mapper behind an interface so a second Mirror (V2 DuckDB) reuses it.
 
 ---
 
@@ -243,28 +252,7 @@ Read committed is fine here; this phase is about mechanics only.
 
 ---
 
-### Phase 9: DuckDB second Mirror (Mirror proves general)
-
-**Build**
-- Extract `WarehouseSink` interface (`Setup`/`WriteBatch`/`Flush`) with
-  ClickHouse behind it.
-- Add `internal/sink/mirror/duckdb`: same type mapper, `CREATE TABLE` without
-  engine clause, upsert keyed by `(_lsn)` max-wins.
-- Same test script runs against both sinks by swapping config.
-
-**Learn**
-- Which DDL is ClickHouse-specific (engine, ORDER BY semantics) vs shared.
-- File-embedded sinks need fsync/close discipline, not TCP retry discipline.
-
-**Prove**
-- One backfill + live-op script lands identically in ClickHouse and DuckDB.
-- No decoder or pipeline code changed to add DuckDB, only a new sink impl.
-
-**Deferred**: Snowflake/BigQuery (phase 14), lake sinks (phase 15), MotherDuck.
-
----
-
-### Phase 10: Router + Kafka stream sink (V1 complete)
+### Phase 9: Router + Kafka stream sink (Stream proves general)
 
 **Build**
 - Static YAML router: `table -> [{sink: kafka, filter_eq: ...}, {sink: clickhouse}]`.
@@ -273,18 +261,40 @@ Read committed is fine here; this phase is about mechanics only.
   headers = lsn/op, idempotency key `table:pk:lsn`.
 - Per-sink retry with exponential backoff, per-sink DLQ + lag counter.
 - Backfill replays publish with `op: snapshot` so consumers can tell them apart.
+- Job manager: specs applied via `POST /api/v1/jobs` (`walrus-cli apply`) are validated (including dialing endpoints), persisted in bbolt as desired state, and run as long-lived jobs under per-job contexts. `start` launches goroutines and returns immediately; `stop` cancels only that job, drains its batch, checkpoints; re-apply stops the old generation and starts the new one; daemon restart relaunches jobs marked running. Handlers never run pipeline work.
 
 **Learn**
 - Mirror wants idempotent upserts versioned by LSN; Stream wants per-change
   messages keyed for dedupe. One ChangeEvent serves both.
 - Topic-per-table keeps ordering per table without cross-table coordination.
 
-**Prove (V1 exit gate)**
-- One `orders` table fans out to ClickHouse + DuckDB + Kafka from one run.
+**Prove**
+- One `orders` table fans out to ClickHouse + Kafka from one run.
 - `rpk topic consume orders` shows insert/update/delete/snapshot messages with keys.
-- `kill -9` + restart: no loss on any sink; replays dedupe by key/`FINAL`.
+- `kill -9` + restart: no loss on either sink; replays dedupe by key/`FINAL`.
 
-**Deferred**: Redis, Elasticsearch, exactly-once, cross-table global ordering, partial-row backfill on demand.
+**Deferred**: Elasticsearch (phase 10), Redis, DuckDB, exactly-once, cross-table global ordering, partial-row backfill on demand.
+
+---
+
+### Phase 10: Elasticsearch search sink (V1 complete)
+
+**Build**
+- `internal/sink/stream/elastic`: index per table, doc `_id` = pk string,
+  `_bulk` flush, tombstone = delete, mapping derived from post-transform schema.
+- Static router extended: `table -> [{sink: elastic, ...}, {sink: kafka}, {sink: clickhouse}]`.
+- Same per-sink retry, DLQ, and lag-counter discipline as phase 9.
+
+**Learn**
+- Search sinks want mapping control plus explicit deletes; stream plumbing
+  stays the same, only the destination contract changes.
+
+**Prove (V1 exit gate)**
+- One `orders` table fans out to ClickHouse + Kafka + Elasticsearch from one run.
+- Doc count in Elasticsearch matches source `FINAL` state after backfill + ops.
+- `kill -9` + restart: no loss on any sink; replays dedupe by `_id`/key/`FINAL`.
+
+**Deferred**: Redis, DuckDB, exactly-once, cross-table global ordering, partial-row backfill on demand.
 
 ---
 
@@ -295,7 +305,7 @@ Read committed is fine here; this phase is about mechanics only.
 - Per-sink lag: Mirror = pending batch rows; Stream = unacked messages; plus
   WAL lag via `pg_wal_lsn_diff(pg_current_wal_lsn(), confirmed_flush_lsn)`.
 - Phase state: BACKFILLING vs STREAMING.
-- `GET /api/v1/stream` SSE, JSON every 500ms.
+- `GET /api/v1/stream` SSE, JSON every 500ms (served by the daemon on `:8080`).
 - Prometheus `/metrics` exporting the same counters and per-sink lag.
 
 **Learn**
@@ -307,15 +317,15 @@ Read committed is fine here; this phase is about mechanics only.
   counters move during a load test; per-sink lag identifies the slow sink.
 - Prometheus endpoint exposes the same numbers for scraping.
 
-**Deferred**: Prometheus, auth, historical metrics.
+**Deferred**: auth, historical metrics.
 
 ---
 
 ### Phase 12: Dashboard
 
 **Build**
-- Embedded static HTML + vanilla JS with `EventSource`. No build step.
-  Read-only views; YAML stays the source of truth, the UI never writes config.
+- Embedded static HTML + vanilla JS with `EventSource`. No build step, no separate web service: the daemon serves it from the same image (`go:embed`).
+  Read-only metrics plus job controls (start/stop/apply via the same API); job specs remain YAML/API-defined, the UI never edits pipeline internals directly.
 - Phase badge, rows/sec, WAL lag, per-sink lag, per-table progress, DLQ tail.
 - React/Vite only if the static page proves too limited.
 
@@ -325,7 +335,7 @@ Read committed is fine here; this phase is about mechanics only.
 **Prove**
 - Browser shows live phase, throughput, per-sink lag, and DLQ entries during backfill.
 
-**Deferred**: config-writing UI, setup wizard, rule toggles, dark-mode theming work.
+**Deferred**: spec-editing UI, setup wizard, rule toggles, dark-mode theming work.
 
 ---
 
@@ -334,37 +344,45 @@ Read committed is fine here; this phase is about mechanics only.
 **Build**
 - Graceful shutdown, retry with backoff, stale-slot detection, config
   validation, table include/exclude filter.
+- Packaging: multi-stage `Dockerfile` (build `web/`, embed, ship `walrus`
+  image) and GoReleaser config publishing `walrus-cli` binaries with
+  checksums to GitHub Releases. Repo compose stays the dev/demo stack.
 - Benchmark at 1M and 10M rows: backfill time, steady-state RSS, lag under load.
 
 **Prove**
 - 10M-row backfill completes, RSS bounded, lag recovers after a write burst.
 - Bad config fails at startup with one clear message.
 - Restart after SIGTERM resumes cleanly.
+- `docker build` produces the `walrus` image; it starts against external
+  Postgres/ClickHouse without repo compose. A GoReleaser dry run produces
+  `walrus-cli` binaries for the target platforms.
 
 **Deferred**: exactly-once, schema-change replication, multi-source, K8s, V2/V3 sinks.
 
 ---
 
-### Phase 14: V2 sinks, gated (Redis -> Elasticsearch -> Snowflake/BigQuery)
+### Phase 14: V2 sinks, gated (Redis -> DuckDB -> Snowflake/BigQuery)
 
-Do these in order. Each reuses the phase 10 test script with only config changed.
+Do these in order. Each reuses the phase 9 test script with only config changed.
 
 **Build**
 - Redis (`internal/sink/stream/redis`): Streams `XADD` mode + Strings `SET
   <table>:<pk>` mode on one `go-redis` client.
-- Elasticsearch (`internal/sink/stream/elastic`): index per table, doc `_id` =
-  pk string, `_bulk` flush, tombstone = delete, mapping from post-transform schema.
+- DuckDB (`internal/sink/mirror/duckdb`): same type mapper, `CREATE TABLE`
+  without engine clause, upsert keyed by `(_lsn)` max-wins. Proves the Mirror
+  interface general; also the offline test target.
 - Snowflake/BigQuery (`internal/sink/mirror/snowflake|bigquery`): shared Parquet
   staging (PUT + COPY / GCS load or Storage Write API) then `MERGE` dedup.
   Creds via env only; tests skip cleanly without them; compose unchanged.
 
 **Learn**
-- Cache sinks want latest-value overwrite; search sinks want mapping control;
-  cloud warehouses want staged loads, not row inserts.
+- Cache sinks want latest-value overwrite; file mirrors want fsync/close
+  discipline, not TCP retries; cloud warehouses want staged loads, not row inserts.
 
 **Prove**
 - Redis: `XREAD` shows ops, `GET <table>:<pk>` shows latest value.
-- Elasticsearch: doc count matches source `FINAL` state after backfill + ops.
+- DuckDB: one backfill + live-op script lands identically in ClickHouse and
+  DuckDB with no decoder or pipeline code changed, only a new sink impl.
 - Snowflake/BigQuery (with creds): backfill + live ops + restart converge via
   `MERGE`; without creds `go test ./...` still passes with skips.
 
@@ -402,7 +420,7 @@ Do Parquet first, Iceberg second. Each reuses the phase 10 test script with only
 3. Phase 4 (ClickHouse writer). Now data moves live.
 4. Phase 5 (checkpoint). Now it is safe.
 5. Phase 8 (snapshot + cutover). Now it is the actual product.
-6. Then phase 9 (DuckDB) + phase 10 (Kafka). Now it is a platform, not a pipe.
+6. Then phase 9 (Kafka) + phase 10 (Elasticsearch). Now it is a platform, not a pipe.
 
 Everything else is observability and polish.
 
@@ -410,8 +428,8 @@ Everything else is observability and polish.
 
 One `orders` table, 1k seeded rows. Start the server, run insert/update/delete
 in `psql`, see the exact current state in ClickHouse via
-`SELECT ... FINAL WHERE _is_deleted = 0`, the same rows in DuckDB, and the same
-ops in the Kafka topic. Then `kill -9` and restart with no lost or duplicated
+`SELECT ... FINAL WHERE _is_deleted = 0`, the same ops in the Kafka topic, and
+the same docs in Elasticsearch. Then `kill -9` and restart with no lost or duplicated
 rows. If that works, the thesis is proven.
 
 ### Concepts checklist
@@ -419,7 +437,7 @@ rows. If that works, the thesis is proven.
 | Phase | Concept |
 |---|---|
 | 1 | WAL, slot, publication, LSN, pgoutput |
-| 2 | catalogs, type mapping, ordering key |
+| 2 | daemon lifecycle, engine + factory registry, config precedence, catalogs, type mapping, ordering key |
 | 3 | binary protocol decoding, relation cache |
 | 4 | ClickHouse batching, ReplacingMergeTree, FINAL |
 | 5 | ack ordering, at-least-once, WAL retention |

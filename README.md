@@ -6,6 +6,6 @@ Three modes (`mirror`/`stream`/`lake`): mirror tables to data warehouses for ana
 
 ### Status
 
-- V1: core engine + ClickHouse, DuckDB, Kafka.
-- V2: Redis, Elasticsearch, Snowflake/BigQuery.
+- V1: core engine + ClickHouse, Kafka, Elasticsearch.
+- V2: Redis, DuckDB, Snowflake/BigQuery.
 - V3: Parquet on S3, Apache Iceberg.

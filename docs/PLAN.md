@@ -4,15 +4,17 @@ Build a **general Postgres CDC platform, ClickHouse-first**, with three sink fam
 
 Source is Postgres only (PG 14+, no extension required). Sinks are pluggable.
 
-1. **Mirror mode (PeerDB-style table replication):** batch writers that own DDL, version rows by `_lsn`, tombstone deletes. Targets: ClickHouse flagship, DuckDB second, Snowflake/BigQuery in V2.
-2. **Stream mode (Sequin-style events):** per-row JSON messages with filter/route/retry per sink. Targets: Kafka first, Redis and Elasticsearch in V2.
+Runtime: the `walrus` binary is the daemon (no subcommands, flags/env only): it owns the pipeline behind a localhost HTTP control API on `:8080` and serves the embedded dashboard from the same process. It ships as the `walrus` Docker image; end users run it with `docker run` against any Postgres/ClickHouse. The separate `walrus-cli` binary is a thin client over that API (`check`, `discover`, `apply`, `status`, `start`, `stop`) and ships as GitHub Release binaries. `web/` is frontend source built and embedded into the image, not a separate service. Repo `docker-compose.yml` is a dev/demo stack (postgres + clickhouse, plus later-phase services), never the install path.
+
+1. **Mirror mode (PeerDB-style table replication):** batch writers that own DDL, version rows by `_lsn`, tombstone deletes. Targets: ClickHouse flagship; DuckDB, Snowflake/BigQuery in V2.
+2. **Stream mode (Sequin-style events):** per-row JSON messages with filter/route/retry per sink. Targets: Kafka first, Elasticsearch second; Redis in V2.
 
 Core stays the same for both: parallel snapshot, WAL CDC (`pgoutput`), consistent snapshot-to-WAL handoff, crash-safe LSN checkpoints, backpressure, in-flight transforms, DLQ, SSE observability.
 
 ### V1 vs V2 vs V3
 
-* **V1:** core engine + ClickHouse -> DuckDB -> Kafka. Shippable platform story with no cloud creds.
-* **V2:** Redis -> Elasticsearch -> Snowflake/BigQuery. All gated so the repo runs without them.
+* **V1:** core engine + ClickHouse -> Kafka -> Elasticsearch. Shippable platform story with no cloud creds.
+* **V2:** Redis -> DuckDB -> Snowflake/BigQuery. All gated so the repo runs without them.
 * **V3:** Parquet on S3 -> Apache Iceberg. Gated like V2 (MinIO locally, catalog via env); repo passes without them.
 
 ---
@@ -47,7 +49,7 @@ Stream envelope adds `Key = table:pk:lsn` as idempotency key.
 Contract: `Setup(DDL) / WriteBatch([]ChangeEvent) / Flush`.
 
 * **ClickHouse (V1 flagship):** auto-DDL to `ReplacingMergeTree(_lsn) ORDER BY (pk)` plus `_lsn UInt64`, `_is_deleted UInt8`. Native TCP `PrepareBatch`, flush every 2,000 rows or 500ms. Deletes become tombstones. Read contract: `SELECT ... FINAL WHERE _is_deleted = 0`.
-* **DuckDB (V1 second):** embedded file, same DDL mapper minus ClickHouse engine clause, upsert by `_lsn`. Proves the Mirror interface with zero infra. Also the offline test target.
+* **DuckDB (V2):** embedded file, same DDL mapper minus ClickHouse engine clause, upsert by `_lsn`. Proves the Mirror interface general with zero infra. Also the offline test target.
 * **Snowflake / BigQuery (V2, gated):** shared Parquet staging layer (local stage PUT + COPY, or GCS load / Storage Write API), then `MERGE` / `ROW_NUMBER()` dedup view. Key-pair / service-account auth. Tests gated behind env creds; repo must pass without them.
 
 ### Stream Sinks (`StreamSink`)
@@ -56,7 +58,7 @@ Contract: `Send(ChangeEvent)` with internal batching where the system supports i
 
 * **Kafka (V1, via Redpanda image):** topic per table, key = pk string, headers = lsn/op. Idempotent producer. Backfill replays as `snapshot` op so consumers can distinguish them.
 * **Redis (V2):** one client, two modes. Streams mode `XADD <table> * ...`, Strings mode `SET <table>:<pk> <json>`. Covers cache-sync demos.
-* **Elasticsearch (V2):** index per table, doc `_id` = pk string, `_bulk` flush, tombstone = delete. Mapping derived from post-transform schema.
+* **Elasticsearch (V1 second search):** index per table, doc `_id` = pk string, `_bulk` flush, tombstone = delete. Mapping derived from post-transform schema.
 
 ### Lake Sinks (`LakeSink`, V3 gated)
 
@@ -72,11 +74,17 @@ Contract: `StageParquet(batch) / Commit`. Reuses post-transform schema, chunk wa
 * **Post-transform DDL:** run the schema through the same chain before Mirror `Setup`, so extracted JSONB keys exist as native columns and dropped columns never exist.
 * **DLQ:** `{lsn, table, sink, raw, error, ts}` appended to NDJSON + atomic counter. Never stalls the pipeline.
 
+### Jobs & Config Precedence
+
+* **Job = long-lived pipeline**, persisted server-side (bbolt). Lifecycle: `pending -> backfilling -> streaming -> stopped|error`. `POST /api/v1/jobs` (apply), `start`/`stop` (cancel only that job's context, drain batch, checkpoint), `GET status`. Specs are validated (including actually dialing endpoints) before persisting. Re-applying a spec stops the old generation and starts the new one. On daemon restart, jobs marked running relaunch and resume from checkpointed LSNs.
+* **Bootstrap vs job config:** listen addr and data dir are env/flags only (the daemon needs them before any job can be applied). Everything else (source/sink DSNs, brokers, topics, paths) is job-spec config, per-field precedence **job spec > env var > built-in default**. Env vars at install time are defaults a job spec can override at runtime; e.g. Kafka need not exist at install. Secrets in specs use `${WALRUS_...}` refs expanded from env at apply time, so stored jobs hold references, not passwords.
+* **Factory registry:** sources/sinks register factories by name (`postgres`, `clickhouse`, `kafka`, `elastic`, ...). The engine instantiates by name from the job spec; unknown names fail fast with the available list. Adding a sink = new package + one registry entry, engine/CLI unchanged.
+
 ### Developer Experience & Web UI
 
-* **Zero-config quick start:** `batch_size: 2000`, `flush_interval: 500ms`, `workers: 4`, CLI flags, YAML config, `docker-compose.yml` with Postgres + ClickHouse (Redpanda, Redis, MinIO join at their phases).
-* **Connector-style CLI:** `discover` (list tables/schemas), `sync` (run pipeline), `check` (validate conns). `spec` is just the commented `config.yaml`. YAML is the source of truth; no Management API in V1.
-* **Dashboard (static HTML + SSE first, monitor-only):** phase badge (`BACKFILLING` vs `STREAMING`), rows/sec, per-sink lag, per-table progress, DLQ tail. Same numbers on Prometheus `/metrics`. React only if the static page proves too limited.
+* **Zero-config quick start:** `batch_size: 2000`, `flush_interval: 500ms`, `workers: 4`. Daemon bootstrap via env/flags (`WALRUS_PG_DSN`, `WALRUS_CH_DSN`, `WALRUS_ADDR`, `WALRUS_DATA_DIR`) with localhost defaults; pipeline shape via YAML job specs applied at runtime, which override env defaults per field. Dev stack is `docker-compose.yml` with Postgres + ClickHouse (Redpanda + Elasticsearch join at their phases; Redis, MinIO later); production is the standalone `walrus` image.
+* **CLI (`walrus-cli`, separate binary):** thin client over the daemon API. `apply -f job.yaml`, `start`/`stop`, `status`, `discover` (list tables/schemas), `check` (runs every configured source/sink `Check`). Pipeline execution is server-side in the daemon; the CLI never touches Postgres/ClickHouse. API binds to localhost only for V1 (no auth).
+* **Dashboard (embedded in image):** phase badge (`BACKFILLING` vs `STREAMING`), rows/sec, per-sink lag, per-table progress, DLQ tail, plus job start/stop controls against the same API. Same numbers on Prometheus `/metrics`. React only if the static page proves too limited.
 
 ---
 
@@ -105,11 +113,11 @@ Contract: `StageParquet(batch) / Commit`. Reuses post-transform schema, chunk wa
           /         \          |      |        |      |
          v           v         v      v        v      v
 +--------------+ +----------+ +----------+ +----------+ +-----------+ +-----------+
-| ClickHouse   | | DuckDB   | | Kafka    | | Redis    | | Elastic   | | Parquet / |
+| ClickHouse   | | Kafka    | | Elastic  | | Redis    | | DuckDB    | | Parquet / |
 | V1 flagship  | | V1       | | V1       | | V2       | | V2        | | Iceberg   |
 +--------------+ +----------+ +----------+ +----------+ +-----------+ | V3 gated  |
 +--------------+ +-----------------------------------------------      +-----------+
-| Snowflake /  | | Control Plane (REST + SSE) + static dashboard |
+| Snowflake /  | | walrus daemon: control API :8080 + SSE + embedded web |
 | BigQuery V2  | |                                               |
 | (gated)      | +-----------------------------------------------+
 +--------------+
@@ -118,21 +126,24 @@ Contract: `StageParquet(batch) / Commit`. Reuses post-transform schema, chunk wa
 Target layout:
 
 ```text
-cmd/server/              # ingest, sync, discover, check, sample-config
+cmd/walrus/              # daemon binary only (flags/env, no subcommands)
+cmd/walrus-cli/          # cobra client: check/discover/apply/start/stop/status
 internal/
-  config/                # YAML + flag loader
-  source/postgres/       # catalog, snapshotter, wal reader
+  config/                # bootstrap env/flags + job spec loader (${VAR} expansion)
+  daemon/                # control API on :8080, job manager, graceful SIGTERM
+  source/postgres/       # connection+Check, catalog, snapshotter, wal reader
   transform/             # chain + DLQ writer
-  pipeline/              # ChangeEvent, batcher, router, orchestrator
+  pipeline/              # Engine struct, ChangeEvent, batcher, router, orchestrator
   sink/
-    mirror/              # warehousesink iface + clickhouse + duckdb (+ snowflake/bq in V2)
-    stream/              # streamsink iface + kafka (+ redis/es in V2)
+    mirror/              # warehousesink iface + clickhouse (+ duckdb/snowflake/bq in V2)
+    stream/              # streamsink iface + kafka, elastic (+ redis in V2)
     lake/                # lakesink iface + parquet/iceberg (V3, gated)
-  state/                 # bbolt LSN + watermarks
-  api/                   # REST + SSE broadcaster
-web/                     # static dashboard
+  state/                 # bbolt: LSN + watermarks + persisted job specs (desired state)
+  api/                   # telemetry types shared by SSE/Prometheus
+web/                     # dashboard source, embedded into the walrus image
 scripts/                 # seed + benchmark scripts
-docker-compose.yml       # postgres + clickhouse (+ redpanda/redis/minio at their phases)
+docker-compose.yml       # dev/demo stack only (not the install path)
+Dockerfile               # multi-stage: build web, embed, ship walrus image
 ```
 
 ---
@@ -143,9 +154,9 @@ Build V1 first and keep it shippable at every step. V2 and V3 only start after t
 
 ### M1: Live WAL-to-ClickHouse loop (days 1-3)
 
-Catalog query (`information_schema` + `pg_index`) -> ClickHouse auto-DDL -> `pglogrepl` consumer (Relation/Insert/Update/Delete/Commit -> ChangeEvent) -> bounded batch writer (`PrepareBatch`, 2,000 rows / 500ms, tombstones on delete) -> bbolt LSN checkpoint + `StandbyStatusUpdate` only after `batch.Send()` returns nil.
+Engine skeleton + connection packages -> catalog query (`information_schema` + `pg_index`) -> ClickHouse auto-DDL -> `pglogrepl` consumer (Relation/Insert/Update/Delete/Commit -> ChangeEvent) -> bounded batch writer (`PrepareBatch`, 2,000 rows / 500ms, tombstones on delete) -> bbolt LSN checkpoint + `StandbyStatusUpdate` only after `batch.Send()` returns nil.
 
-Prove: `INSERT`/`UPDATE`/`DELETE` in psql appear in `SELECT ... FINAL WHERE _is_deleted = 0`; `kill -9` + restart loses nothing.
+Prove: the `walrus` daemon starts (binary or image entrypoint) and `walrus-cli check` (via API) validates Postgres + ClickHouse; `INSERT`/`UPDATE`/`DELETE` in psql appear in `SELECT ... FINAL WHERE _is_deleted = 0`; `kill -9` + restart loses nothing.
 
 ### M2: Transforms + DLQ (days 4-5)
 
@@ -159,28 +170,28 @@ Chunk by `ctid` page ranges (last chunk open-ended), 4 workers streaming `snapsh
 
 Prove: concurrent writes during backfill still converge (`FINAL` count + checksum match), `kill -9` mid-backfill resumes exactly.
 
-### M4: DuckDB second Mirror (V1)
-
-Implement `WarehouseSink` interface with ClickHouse behind it, add DuckDB impl (same mapper, upsert by `_lsn`). Same test suite passes on both by swapping sink.
-
-Prove: one backfill lands identically in ClickHouse and DuckDB.
-
-### M5: Router + Kafka Stream (V1 complete)
+### M4: Router + Kafka Stream
 
 Static YAML router `table -> sinks + filter_eq`. Kafka sender: topic per table, key = pk, idempotency key header, retries with backoff, per-sink DLQ + lag metric. Backfill replays as `snapshot` op. Partial-row backfill on demand is post-V1.
 
-Prove (V1 exit gate): one `orders` table fans out to ClickHouse + DuckDB + Kafka; per-sink lag visible over SSE; restart loses nothing on any sink.
+Prove: one `orders` table fans out to ClickHouse + Kafka; `rpk topic consume orders` shows insert/update/delete/snapshot messages with keys; restart loses nothing on either sink.
+
+### M5: Elasticsearch search sink (V1 complete)
+
+Index per table, doc `_id` = pk string, `_bulk` flush, tombstone = delete. Mapping derived from post-transform schema.
+
+Prove (V1 exit gate): one `orders` table fans out to ClickHouse + Kafka + Elasticsearch; per-sink lag visible over SSE; restart loses nothing on any sink.
 
 ### M6: API + dashboard (V1 polish)
 
-Atomic counters (extracted/inserted/filtered/dlq/flush latency), WAL lag via `pg_wal_lsn_diff`, phase state, per-sink lag, `GET /api/v1/stream` SSE every 500ms plus Prometheus `/metrics` with the same numbers, static HTML dashboard (monitor-only).
+Atomic counters (extracted/inserted/filtered/dlq/flush latency), WAL lag via `pg_wal_lsn_diff`, phase state, per-sink lag, `GET /api/v1/stream` SSE every 500ms plus Prometheus `/metrics` with the same numbers, dashboard embedded in the daemon with job controls (no separate web service).
 
 Prove: `curl -N` shows JSON every 500ms; browser shows phase, throughput, lag, DLQ tail during backfill.
 
-### M7: V2 sinks (gated, in order: Redis -> Elasticsearch -> Snowflake/BigQuery)
+### M7: V2 sinks (gated, in order: Redis -> DuckDB -> Snowflake/BigQuery)
 
 * Redis: `XADD` + `SET` modes on one client.
-* Elasticsearch: `_bulk` flush, `_id` = pk, tombstone delete.
+* DuckDB: embedded file, same DDL mapper minus ClickHouse engine clause, upsert by `_lsn`. Proves the Mirror interface general. Also the offline test target.
 * Snowflake/BigQuery: Parquet staging + COPY/load + MERGE, creds via env, tests skipped without them.
 
 Prove: each V2 sink reuses the V1 test script (backfill + live ops + restart) with only config changed.
@@ -205,9 +216,9 @@ Prove: Parquet row counts match source after backfill + ops and restart resumes 
 1. M1 live loop. Data moves.
 2. M2 checkpoint ordering (sink first, Postgres second). Data is safe.
 3. M3 snapshot + cutover. It is the actual product.
-4. M4 DuckDB. Proves Mirror is general.
-5. M5 Kafka + router. Proves Stream is general.
+4. M4 Kafka + router. Proves Stream is general.
+5. M5 Elasticsearch. Search indexing from the same ChangeEvent.
 
 ### First demo, defined
 
-One `orders` table, 1k seeded rows. Start server, run insert/update/delete in psql, see current state in ClickHouse (`FINAL`), same rows in DuckDB, same ops in Kafka topic. `kill -9`, restart, no loss. That is the thesis.
+One `orders` table, 1k seeded rows. Start the walrus daemon, run insert/update/delete in psql, see current state in ClickHouse (`FINAL`), same ops in the Kafka topic, same docs in Elasticsearch. `kill -9`, restart, no loss. That is the thesis.
